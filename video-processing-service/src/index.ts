@@ -1,58 +1,90 @@
-import express from "express";
-import {
-  setupDirectories,
-  downloadRawVideo,
-  convertVideo,
+import express from 'express';
+
+import { 
   uploadProcessedVideo,
+  downloadRawVideo,
   deleteRawVideo,
   deleteProcessedVideo,
-} from "./storage";
+  convertVideo,
+  setupDirectories
+} from './storage';
+import { isVideoNew, setVideo } from "./firestore";
+// Create the local directories for videos
+setupDirectories();
 
 const app = express();
 app.use(express.json());
 
-// Make sure local folders (./raw-videos, ./processed-videos) exist inside the container
-setupDirectories();
+// Process a video file from Cloud Storage into 360p
+app.post('/process-video', async (req, res) => {
 
-app.post("/process-video", async (req, res) => {
+  // Get the bucket and filename from the Cloud Pub/Sub message
+  let data;
   try {
-    // 1) Decode the Pub/Sub message from GCS
-    const pubsubMessage = req.body?.message?.data;
-    if (!pubsubMessage) {
-      console.error("No Pub/Sub message data");
-      return res.status(400).send("Bad Request: no message data");
+    const message = Buffer.from(req.body.message.data, 'base64').toString('utf8');
+    data = JSON.parse(message);
+    if (!data.name) {
+      throw new Error('Invalid message payload received.');
     }
-
-    const messageJson = Buffer.from(pubsubMessage, "base64").toString();
-    const event = JSON.parse(messageJson); // { bucket, name, ... }
-    const { name } = event; // file name in the raw bucket
-
-    console.log("Processing file:", name);
-
-    // 2) Download from raw bucket to ./raw-videos/<name>
-    await downloadRawVideo(name);
-
-    // 3) Convert ./raw-videos/<name> → ./processed-videos/<name>
-    await convertVideo(name, name);
-
-    // 4) Upload ./processed-videos/<name> → processed GCS bucket
-    await uploadProcessedVideo(name);
-
-    // 5) Clean up local files
-    await deleteRawVideo(name);
-    await deleteProcessedVideo(name);
-
-    console.log("Done processing", name);
-    return res.status(200).send();
-  } catch (err) {
-    console.error("Handler /process-video failed:", err);
-    return res.status(500).send();
+  } catch (error) {
+    console.error(error);
+    return res.status(400).send('Bad Request: missing filename.');
   }
+
+  const inputFileName = data.name;
+  const outputFileName = `processed-${inputFileName}`;
+   const videoId = inputFileName.split('.')[0];
+
+  console.log("➡️ process-video triggered");
+  console.log("inputFileName:", inputFileName);
+  console.log("videoId:", videoId);
+
+   const isNew = await isVideoNew(videoId);
+   console.log("isVideoNew:", isNew);
+
+if (!isNew) {
+  console.log("❌ Video already exists, skipping:", videoId);
+  return res.status(400).send('Bad Request: video already processing or processed.');
+}
+ else {
+    await setVideo(videoId, {
+      id: videoId,
+      uid: videoId.split('-')[0],
+      status: 'processing'
+    });
+  }
+  console.log("✅ setVideo(processing) written for:", videoId);
+
+  // Download the raw video from Cloud Storage
+  await downloadRawVideo(inputFileName);
+
+  // Process the video into 360p
+  try { 
+    await convertVideo(inputFileName, outputFileName)
+  } catch (err) {
+    await Promise.all([
+      deleteRawVideo(inputFileName),
+      deleteProcessedVideo(outputFileName)
+    ]);
+    return res.status(500).send('Processing failed');
+  }
+  
+  // Upload the processed video to Cloud Storage
+  await uploadProcessedVideo(outputFileName);
+   await setVideo(videoId, {
+    status: 'processed',
+    filename: outputFileName
+  });
+
+  await Promise.all([
+    deleteRawVideo(inputFileName),
+    deleteProcessedVideo(outputFileName)
+  ]);
+
+  return res.status(200).send('Processing finished successfully');
 });
 
-// Cloud Run expects port 8080
-const port = process.env.PORT || 8080;
-
+const port = process.env.PORT || 3000;
 app.listen(port, () => {
-  console.log(`Video processing service listening at http://localhost:${port}`);
+    console.log(`Server is running on port ${port}`);
 });
